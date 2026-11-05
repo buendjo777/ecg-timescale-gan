@@ -87,5 +87,82 @@ python generate_figs.py --out figures
 
 ## Results
 
+Every figure below comes from the thesis, on 83 150 ten-second windows from the 23 records
+of the MIT-BIH Atrial Fibrillation Database, 49 805 of them normal rhythm. Cross-validation
+is grouped by patient throughout, so no record appears in both a training and a test fold,
+and each figure is the mean over folds with its standard deviation.
+
+### The transform
+
+The inverse CWT recovers a real mitdb segment at a Pearson correlation of **0.9976** and a
+normalised RMSE of **0.0605**. On sinusoids of one to four components the correlation is
+0.9940, and on synthetic ECG from the McSharry model 0.9744. The representation is therefore
+invertible in practice as well as in principle, which is what allows a generated scalogram to
+be carried back to a waveform a cardiologist can read.
+
+### The generator
+
+Two WGAN-GP runs, one per QRS orientation group, 1000 epochs each. The Wasserstein estimate
+shrinks throughout and the output is diverse rather than collapsed: mean pairwise distance
+172.07 among generated windows against 172.88 among real ones.
+
+The output is not, however, a valid transform. Inverting a tensor to a signal, transforming
+that signal again and correlating the two gives **0.9986** for real windows and **0.9439**
+for generated ones, with the distributions not overlapping. Nothing in the Wasserstein
+objective requires a generated tensor to be the transform of any signal, so the generator
+learned scalogram-like texture rather than the manifold of real scalograms. Measured with a
+ratio-based Fréchet distance against a patient-disjoint floor, generated samples sit **10.68**
+times further from real data than two disjoint groups of real patients sit from each other.
+
+Both trained generators are published as release assets.
+
+### The classifier
+
+| Backbone | Acc. | Sens. | Spec. | F1 | AUC |
+|---|---|---|---|---|---|
+| ResNet-50 | 0.788 | 0.852 | 0.744 | 0.763 | 0.938 ± 0.067 |
+| EfficientNet-B0 | 0.866 | 0.889 | 0.850 | 0.841 | 0.955 ± 0.046 |
+
+Both with BatchNorm frozen in the fine-tuning phase, which is the configuration Chapter 7
+selects. EfficientNet-B0 was chosen for the augmentation experiment, where it reaches an AUC
+of **0.9319 ± 0.0376**.
+
+The threshold-dependent figures sit well below the AUC because `cross_validate` cuts at a
+fixed 0.5 and never tunes it. The ranking the classifier achieves is good; the operating point
+is not chosen. Tuning it on the inner validation split would cost nothing in AUC and is left
+undone.
+
+The R-R interval baseline in `Classifier/RR_Baseline.py` reaches an AUC of **0.9767 ± 0.0053**
+from fourteen interval statistics and no wavelet transform at all. It beats the CNN on this
+task. Atrial fibrillation is defined by irregular beat timing, which those statistics measure
+directly and which the real recordings already contain in quantity, so the time-scale
+representation has nothing to add here. The case where it would is an arrhythmia decided by
+the shape of the complex rather than by its timing.
+
+### Augmentation
+
+| Training set | Acc. | Sens. | Spec. | F1 | AUC |
+|---|---|---|---|---|---|
+| Real data only | 0.854 | 0.804 | 0.888 | 0.816 | 0.9319 ± 0.0376 |
+| With synthetic data | 0.840 | 0.714 | 0.925 | 0.782 | 0.9279 ± 0.0387 |
+
+Adding 15 000 synthetic AFIB windows moves the AUC by **−0.0040**. The experiment was repeated
+on reduced patient sets to see whether the effect depends on how much real data is available:
+
+| Patients | Real only | With synthetic | Change |
+|---|---|---|---|
+| 23 | 0.9319 | 0.9279 | −0.0040 |
+| 10 | 0.9611 | 0.9560 | −0.0051 |
+| 5 | 0.9673 | 0.9685 | +0.0012 |
+
+**Synthetic data produced no detectable effect on classifier performance.** All three changes
+are smaller than the spread between folds of a single run by an order of magnitude, and the
+sign varies. Whether synthetic data helps in a regime with far fewer patients than five is a
+question this cohort cannot answer.
+
+The variation along any row of the fold-level results is much larger than the difference
+between any pair of rows, which is the observation the thesis rests on: what this classifier
+is short of is patients, not windows. Per-fold figures are in Annex A of the thesis.
+
 ## Use of AI tools
 AI coding assistants were used to assist in generating the figures used (generate_figs.py)
