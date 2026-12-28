@@ -41,6 +41,7 @@ Classifier/
   AFIB_CNN_Classifier.py
   RR_Baseline.py           R-R interval baseline, no CWT
   plot_confusion.py        confusion-matrix grid of every results_*.npy
+  Grad_CAM.py              which parts of the scalogram the classifier relies on
 GAN/
   Wavelet_Preprocessor.py
   Wavelet_WGAN.py
@@ -72,6 +73,7 @@ python Classifier/Classifier_Preprocessor.py
 python Classifier/AFIB_CNN_Classifier.py --backbone EfficientNetB0
 python Classifier/RR_Baseline.py
 python Classifier/plot_confusion.py
+python Classifier/Grad_CAM.py --weights models/effb0_afdb.weights.h5
 
 # GAN data and training
 python GAN/Wavelet_Preprocessor.py --lead-group upright
@@ -164,5 +166,23 @@ The variation along any row of the fold-level results is much larger than the di
 between any pair of rows, which is the observation the thesis rests on: what this classifier
 is short of is patients, not windows. Per-fold figures are in Annex A of the thesis.
 
+### What the classifier looks at (Grad-CAM)
+
+This was added after the thesis. Grad-CAM was applied to the last convolutional layer of an
+EfficientNet-B0 trained once with the thesis code on 19 patients, because the weights of the
+cross-validation models were not kept. The other four patients (05121, 05261, 07859 and 07910)
+were used to decided when training stopped. Each panel shows one random window that the model classifies correctly.
+
+![Regions that push towards AFIB](figures/gradcam_AFIB.png)
+![Regions that push towards N](figures/gradcam_N.png)
+
+For AFIB the highlight falls mostly on the heartbeats, in the upper half of the scalogram. For
+normal rhythm it varies by patient, and often covers the slow bands at the bottom. The map has
+only 2 x 16 positions, so it shows broad regions and not single beats. It shows where the model
+looks, not why, and most of these patients were in its training set.
+
+The weights are published as a release asset, `effb0_afdb.weights.h5`. Save the file in `models/`
+to run the script.
+
 ## Use of AI tools
-AI coding assistants were used to assist in generating the figures used (generate_figs.py)
+AI coding assistants were used to assist in generating the figures used (generate_figs.py) 
