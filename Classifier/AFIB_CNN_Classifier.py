@@ -132,7 +132,7 @@ def inner_split(ytr, groups_tr, n_splits=5):
     n_splits = min(n_splits, len(np.unique(groups_tr)))
     if n_splits < 2:
         raise RuntimeError("No grouped validation split: the training fold has one patient.")
-    splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
+    splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=False)
     for tr_idx, val_idx in splitter.split(placeholder, ytr, groups_tr):
         if len(np.unique(ytr[tr_idx])) > 1 and len(np.unique(ytr[val_idx])) > 1:
             return tr_idx, val_idx
@@ -216,7 +216,7 @@ def cross_validate(backbone_fn, name, X, y, groups, preprocess_fn=None, synth=No
     n_splits = min(CLASSIFIER.n_folds, len(np.unique(groups)))
     if n_splits < CLASSIFIER.n_folds:
         print(f"  {len(np.unique(groups))} patients: {n_splits}-fold CV", flush=True)
-    gkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
+    gkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=False)
     all_true, all_pred, all_tuned, thresholds, fold_aucs = [], [], [], [], []
     placeholder = np.zeros(len(y))
 
