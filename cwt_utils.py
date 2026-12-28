@@ -1,4 +1,4 @@
-"""This script includes all of the functions to do with the continous wavelet transform used by the CNN and the GAN.
+"""This script includes all of the functions to do with the continuous wavelet transform used by the CNN and the GAN.
 
 The forward transform is pywt's complex Morlet CWT. The inverse is the
 single-integral reconstruction derived mathematically:
@@ -12,9 +12,6 @@ import pywt
 from scipy.signal import butter, filtfilt
 
 DEFAULT_LEAD = {'mitdb': 'MLII', 'afdb': 'ECG1'}
-
-# All four afdb rhythms are indexed even though only N and AFIB are kept.
-RHYTHMS = {'AFIB', 'AFL', 'J', 'N'}
 
 
 def make_scales(fs, f_min, f_max, n_scales, fc):
@@ -64,7 +61,7 @@ def scalogram_to_signal(tensor, scales, C_psi):
 
         x(t) = 2 / K * Re( sum_j W(a_j, t) * da_j / a_j^(3/2) )
 
-    with C_psi = K from reconstruction_constant(). 
+    with C_psi = K from reconstruction_constant().
     The result has zero mean; add back the mean returned by signal_to_scalogram()."""
     coefs = tensor[:, :, 0] + 1j * tensor[:, :, 1]
     delta_a = _midpoint_widths(scales)
@@ -82,7 +79,7 @@ def bandpass_filter(sig, fs, low=0.5, high=40.0, order=4):
 
 def select_lead(record, db='mitdb', channel=None):
     """Return one channel of a wfdb record as a 1-D array.
-    The channel is chosen by name: 'channel' if given, if not MLII for mitdb and ECG1 for afdb."""
+    The channel is chosen by name: 'channel' if given, if not, MLII for mitdb and ECG1 for afdb."""
     if db not in DEFAULT_LEAD:
         raise ValueError(f"Unknown db: {db}")
     names = list(record.sig_name)
@@ -114,11 +111,11 @@ def rhythm_index(rhythm_ann):
     Returns (samples, labels): the sample where each rhythm starts and the rhythm's name."""
     samples, labels = [], []
     for s, aux in zip(rhythm_ann.sample, rhythm_ann.aux_note):
-        # aux_note looks like "(AFIB", so strip it down to the rhythm name.
-        aux = aux.strip().strip('(').strip(')')
-        if aux in RHYTHMS:
+        # Every "(" rhythm is indexed so an unlisted one doesn't leak in.
+        aux = aux.replace('\x00', '').strip()
+        if aux.startswith('('):
             samples.append(int(s))
-            labels.append(aux)
+            labels.append(aux.strip('(').strip(')'))
     return np.asarray(samples, dtype=np.int64), labels
 
 

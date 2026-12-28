@@ -12,9 +12,12 @@ Usage:
     python Classifier/AFIB_CNN_Classifier.py
     python Classifier/AFIB_CNN_Classifier.py --exclude-pure-afib --tag drop_pure
     CUDA_VISIBLE_DEVICES=N python Classifier/AFIB_CNN_Classifier.py
+    python Classifier/AFIB_CNN_Classifier.py [--synth-n 7500] train
+    python Classifier/AFIB_CNN_Classifier.py [--synth-n 7500] score mitdb
 
 Reads the arrays written by Classifier_Preprocessor.py and writes the
 comparison plot and raw results to CLASSIFIER.results_dir.
+train fits one model on afdb and score runs it on another database, both on Classifier_Preprocessor.py --db arrays.
 """
 
 import argparse
@@ -37,10 +40,13 @@ from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 from tensorflow.keras.applications import ResNet50, EfficientNetB0
 from tensorflow.keras.applications import resnet as resnet_pp
 from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.metrics import (accuracy_score, f1_score, recall_score, precision_score, confusion_matrix, roc_auc_score)
+from sklearn.metrics import (accuracy_score, f1_score, recall_score, precision_score, confusion_matrix, roc_auc_score, roc_curve)
 
 from cwt_utils import make_scales
 from config import CLASSIFIER, WAVELET, SEED, PURE_AFIB_RECORDS
+from Classifier.Classifier_Preprocessor import EXTERNAL_DIR
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 # Each backbone with the preprocessing its ImageNet weights expect.
@@ -93,8 +99,6 @@ def class_weights(y):
 
 
 class _RowSubset:
-    """Read-only view of some rows of a large array, without copying."""
-
     def __init__(self, base, idx):
         self.base = base
         self.idx = np.asarray(idx)
@@ -109,8 +113,6 @@ class _RowSubset:
 
 
 class _ConcatRows:
-    """Read-only view of two arrays stacked by rows, without copying."""
-
     def __init__(self, a, b):
         self.a, self.b = a, b
         self.n_a = len(a)
@@ -125,17 +127,16 @@ class _ConcatRows:
 
 
 def inner_split(ytr, groups_tr, n_splits=5):
-    """Splits a training fold into train/validation indices by record.
-    Splits whose validation part lacks one of the classes are skipped."""
+    """Splits a training fold into train/validation indices by record."""
     placeholder = np.zeros(len(ytr))
     n_splits = min(n_splits, len(np.unique(groups_tr)))
     if n_splits < 2:
         raise RuntimeError("No grouped validation split: the training fold has one patient.")
     splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
     for tr_idx, val_idx in splitter.split(placeholder, ytr, groups_tr):
-        if len(np.unique(ytr[val_idx])) > 1:
+        if len(np.unique(ytr[tr_idx])) > 1 and len(np.unique(ytr[val_idx])) > 1:
             return tr_idx, val_idx
-    raise RuntimeError("The training fold is too record-poor to validate on.")
+    raise RuntimeError("No split has both N and AFIB in training and in validation.")
 
 
 def fit_phase(model, Xtr, ytr, groups_tr, lr, epochs, cw, n_real=None):
@@ -172,8 +173,26 @@ def fit_phase(model, Xtr, ytr, groups_tr, lr, epochs, cw, n_real=None):
     model.fit(train_ds, validation_data=val_ds, epochs=epochs, steps_per_epoch=steps_per_epoch, validation_steps=validation_steps, class_weight=cw, callbacks=callbacks, verbose=2)
 
 
-def evaluate_fold(backbone_fn, name, Xtr, ytr, groups_tr, Xte, preprocess_fn=None, n_real=None):
-    """Trains a fresh model on one fold and return its test probabilities."""
+def predict_rows(model, X, rows):
+    """Returns the AFIB probability of the given rows of X."""
+    def gen():
+        for i in rows:
+            yield X[i]
+    ds = tf.data.Dataset.from_generator(gen, output_signature=tf.TensorSpec(X.shape[1:], tf.float32))
+    ds = ds.batch(CLASSIFIER.batch_size).prefetch(tf.data.AUTOTUNE)
+    return model.predict(ds, verbose=0).flatten()
+
+
+def pick_threshold(y_val, p_val):
+    """Returns the threshold with the highest sensitivity + specificity."""
+    fpr, tpr, thresholds = roc_curve(y_val, p_val)
+    # The first threshold is infinite (it calls every window N), so skip it.
+    best = np.argmax(tpr[1:] - fpr[1:]) + 1
+    return float(thresholds[best])
+
+
+def evaluate_fold(backbone_fn, name, Xtr, ytr, groups_tr, Xte, preprocess_fn=None, n_real=None, fold=1):
+    """Trains a fresh model on one fold. Returns its test probabilities and its tuned threshold."""
     model, base = build_model(Xtr.shape[1:], backbone_fn, name, preprocess_fn=preprocess_fn)
     # TODO: Try doing it again without reweighting after adding synthetic data, keep real weights only.
     cw = class_weights(ytr)
@@ -182,13 +201,12 @@ def evaluate_fold(backbone_fn, name, Xtr, ytr, groups_tr, Xte, preprocess_fn=Non
     unfreeze_top(base, CLASSIFIER.n_unfreeze)
     fit_phase(model, Xtr, ytr, groups_tr, CLASSIFIER.phase2_lr, CLASSIFIER.phase2_epochs, cw, n_real=n_real)
 
-    def gen_pred():
-        for x in Xte:
-            yield x
-    test_ds = tf.data.Dataset.from_generator(gen_pred, output_signature=tf.TensorSpec(Xte.shape[1:], tf.float32),).batch(CLASSIFIER.batch_size).prefetch(tf.data.AUTOTUNE)
-    y_prob = model.predict(test_ds, verbose=0).flatten()
+    _, val_idx = inner_split(ytr[:n_real], groups_tr[:n_real])
+    threshold = pick_threshold(ytr[val_idx], predict_rows(model, Xtr, val_idx))
+    y_prob = predict_rows(model, Xte, range(len(Xte)))
+    model.save_weights(os.path.join(CLASSIFIER.results_dir, f'{name}_fold{fold}.weights.h5'))
     tf.keras.backend.clear_session()
-    return y_prob
+    return y_prob, threshold
 
 
 def cross_validate(backbone_fn, name, X, y, groups, preprocess_fn=None, synth=None):
@@ -199,15 +217,12 @@ def cross_validate(backbone_fn, name, X, y, groups, preprocess_fn=None, synth=No
     if n_splits < CLASSIFIER.n_folds:
         print(f"  {len(np.unique(groups))} patients: {n_splits}-fold CV", flush=True)
     gkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
-    all_true, all_pred, fold_aucs = [], [], []
+    all_true, all_pred, all_tuned, thresholds, fold_aucs = [], [], [], [], []
     placeholder = np.zeros(len(y))
 
     for fold, (tr, te) in enumerate(gkf.split(placeholder, y, groups), 1):
-        ytr_local, yte_local = y[tr], y[te]
-        print(f"  Fold {fold} | "
-              f"train: N={int((ytr_local==0).sum())} AFIB={int((ytr_local==1).sum())} | "
-              f"test: N={int((yte_local==0).sum())} AFIB={int((yte_local==1).sum())} | "
-              f"records train={len(np.unique(groups[tr]))} test={len(np.unique(groups[te]))}")
+        print(f"  Fold {fold}: test patients {np.unique(groups[te])}")
+        print(f"    windows [N AFIB]: train {np.bincount(y[tr], minlength=2)}, test {np.bincount(y[te], minlength=2)}")
 
         Xtr, ytr, gtr, n_real = _RowSubset(X, tr), y[tr], groups[tr], None
         if synth is not None:
@@ -219,14 +234,14 @@ def cross_validate(backbone_fn, name, X, y, groups, preprocess_fn=None, synth=No
             print(f"    + {len(ys)} synthetic rows into train "
                   f"(real {n_real}); test fold untouched")
 
-        y_prob = evaluate_fold(backbone_fn, name, Xtr, ytr, gtr, _RowSubset(X, te), preprocess_fn=preprocess_fn, n_real=n_real)
-        # TODO: Tune the threshold on the validation split internally within folds, using something like:
-        # def pick_threshold(y_val, p_val):
-        #    fpr, tpr, thr = roc_curve(y_val, p_val)
-        #    return float(thr[np.argmax(tpr - fpr)])
-
+        y_prob, threshold = evaluate_fold(backbone_fn, name, Xtr, ytr, gtr, _RowSubset(X, te), preprocess_fn=preprocess_fn, n_real=n_real, fold=fold)
+        np.savez(os.path.join(CLASSIFIER.results_dir, f'scores_{name}_fold{fold}.npz'), score=y_prob, label=y[te], patient=groups[te])
         y_pred = (y_prob >= 0.5).astype(int)
-        all_true.extend(y[te]); all_pred.extend(y_pred)
+        y_tuned = (y_prob >= threshold).astype(int)
+        print(f"    tuned threshold {threshold:.3f}: acc={accuracy_score(y[te], y_tuned):.4f}")
+        all_true.extend(y[te]); all_pred.extend(y_pred); all_tuned.extend(y_tuned)
+        thresholds.append(threshold)
+
         fold_auc = (roc_auc_score(y[te], y_prob)
                     if len(np.unique(y[te])) > 1 else float('nan'))
         fold_aucs.append(fold_auc)
@@ -246,10 +261,15 @@ def cross_validate(backbone_fn, name, X, y, groups, preprocess_fn=None, synth=No
         specificity = recall_score(y_true, y_pred, pos_label=0, zero_division=0),
         precision   = precision_score(y_true, y_pred, zero_division=0),
         auc         = float(np.nanmean(fold_aucs)),
-        # TODO: ddof=1
         auc_std     = float(np.nanstd(fold_aucs)),
         auc_folds   = fold_aucs,
         confusion   = confusion_matrix(y_true, y_pred),
+        thresholds        = thresholds,
+        tuned_accuracy    = accuracy_score(y_true, all_tuned),
+        tuned_f1          = f1_score(y_true, all_tuned, zero_division=0),
+        tuned_sensitivity = recall_score(y_true, all_tuned, zero_division=0),
+        tuned_specificity = recall_score(y_true, all_tuned, pos_label=0, zero_division=0),
+        tuned_confusion   = confusion_matrix(y_true, all_tuned),
     )
 
 
@@ -263,7 +283,6 @@ def plot_results(results, tag='abs'):
     for i, r in enumerate(results):
         ax.bar(x + i * width, [r[m] for m in metrics], width, label=r['model'])
 
-    # TODO: I cant get the ticks to be centered
     ax.set_xticks(x + width / 2)
     ax.set_xticklabels(metrics)
     ax.set_ylim(0, 1.05)
@@ -273,6 +292,90 @@ def plot_results(results, tag='abs'):
     plt.tight_layout()
     out = os.path.join(CLASSIFIER.results_dir, f'comparison_{tag}.png')
     plt.savefig(out, dpi=300)
+    print(f"Saved {out}")
+
+def three_channels(X):
+    return np.broadcast_to(X[..., None], X.shape + (3,))
+
+
+def model_path(synth_n):
+    """Weights file of the model trained with synth_n synthetic windows."""
+    name = 'effb0_afdb'
+    if synth_n:
+        name = f'effb0_afdb_synth{synth_n}'
+    return ROOT / 'models' / f'{name}.weights.h5'
+
+def load_set(name):
+    """Loads the windows, labels and patients of one set."""
+    folder = os.path.join(EXTERNAL_DIR, name)
+    X = np.load(os.path.join(folder, 'X_abs.npy'), mmap_mode='r')
+    y = np.load(os.path.join(folder, 'y_labels.npy'))
+    patients = np.load(os.path.join(folder, 'patient_ids.npy'))
+    return three_channels(X), y, patients
+
+def build_external_model():
+    input_shape = (WAVELET.n_scales, CLASSIFIER.seg_length, 2)
+    thesis_model, base = build_model(input_shape, EfficientNetB0, 'EfficientNetB0')
+    start = thesis_model.get_layer('to_display_range').input
+    model = Model(start, thesis_model.output)
+    return model, base
+
+def train(synth_n):
+    """Trains one EfficientNetB0 on afdb and saves its weights."""
+    tf.keras.utils.set_random_seed(SEED)
+    X, y, groups = load_set('afdb')
+    model, base = build_external_model()
+    n_real = len(y)
+
+    if synth_n:
+        Xs = np.load(os.path.join(EXTERNAL_DIR, 'synth', 'X_abs.npy'), mmap_mode='r')
+        if synth_n > len(Xs):
+            raise SystemExit(f"--synth-n {synth_n} > {len(Xs)} available")
+        Xs = three_channels(Xs[:synth_n])
+        ys = np.ones(synth_n, dtype=y.dtype)
+        gs = np.full(synth_n, 'synth')
+        X = _ConcatRows(X, Xs)
+        y = np.concatenate([y, ys])
+        groups = np.concatenate([groups, gs])
+
+    cw = class_weights(y)
+    fit_phase(model, X, y, groups, CLASSIFIER.phase1_lr, CLASSIFIER.phase1_epochs, cw, n_real=n_real)
+    unfreeze_top(base, CLASSIFIER.n_unfreeze)
+    fit_phase(model, X, y, groups, CLASSIFIER.phase2_lr, CLASSIFIER.phase2_epochs, cw, n_real=n_real)
+
+    weights = model_path(synth_n)
+    os.makedirs(weights.parent, exist_ok=True)
+    model.save_weights(weights)
+    print(f"Saved {weights}")
+
+
+def score(name, synth_n):
+    """Scores a set into results/scores_<set>.npz."""
+    db = name
+    if name == 'inner_val':
+        db = 'afdb'
+    X, y, groups = load_set(db)
+    model, _ = build_external_model()
+    model.load_weights(model_path(synth_n))
+
+    if name == 'inner_val':
+        _, rows = inner_split(y, groups)
+    else:
+        rows = np.arange(len(y))
+
+    y_prob = predict_rows(model, X, rows)
+
+    folder = os.path.join(EXTERNAL_DIR, db)
+    records = np.load(os.path.join(folder, 'record_ids.npy'))
+    bounds = np.load(os.path.join(folder, 'window_bounds.npy'))
+
+    out_name = f'scores_{name}'
+    if synth_n:
+        out_name = f'scores_{name}_synth{synth_n}'
+    out = ROOT / 'results' / f'{out_name}.npz'
+    os.makedirs(out.parent, exist_ok=True)
+    np.savez(out, score=y_prob, label=y[rows], patient=groups[rows], record=records[rows],
+             start=bounds[rows, 0], end=bounds[rows, 1])
     print(f"Saved {out}")
 
 
@@ -295,7 +398,15 @@ def main():
                    help="train only this backbone")
     p.add_argument('--tag', default='abs',
                    help="suffix for comparison_<tag>.png and results_<tag>.npy")
+    p.add_argument('cmd', nargs='?', choices=['train', 'score'], help="train or score the afdb model instead")
+    p.add_argument('set', nargs='?', help="set to score: inner_val, mitdb, ltafdb, mitdb_ch1, ...")
     args = p.parse_args()
+    if args.cmd == 'train':
+        return train(args.synth_n)
+    if args.cmd == 'score':
+        return score(args.set, args.synth_n)
+    if args.synth_n and not args.synth_dir:
+        p.error("--synth-n needs --synth-dir")
 
     tf.keras.utils.set_random_seed(SEED)
     os.makedirs(CLASSIFIER.results_dir, exist_ok=True)
@@ -335,14 +446,9 @@ def main():
                 f"--n-patients {args.n_patients} > {len(recs)} available")
         rng = np.random.default_rng(args.patient_seed)
         keep = rng.choice(recs, size=args.n_patients, replace=False)
-        for _ in range(200):
-            m = np.isin(groups, keep)
-            if len(np.unique(y[m])) > 1:
-                break
-            keep = rng.choice(recs, size=args.n_patients, replace=False)
-        else:
-            raise SystemExit("no subset of that size holds both classes")
         mask = np.isin(groups, keep)
+        if len(np.unique(y[mask])) < 2:
+            raise SystemExit("These patients have only one class.")
         idx = np.flatnonzero(mask)
         X, y, groups = _RowSubset(X, idx), y[idx], groups[idx]
         print(f"n-patients={args.n_patients} seed={args.patient_seed} "
@@ -376,6 +482,8 @@ def main():
         print(f"{r['model']:<18}{r['accuracy']:>8.4f}{r['f1']:>8.4f}"
               f"{r['sensitivity']:>8.4f}{r['specificity']:>8.4f}"
               f"{r['auc']:>8.4f}{r['auc_std']:>7.4f}")
+        print(f"{'  tuned':<18}{r['tuned_accuracy']:>8.4f}{r['tuned_f1']:>8.4f}"
+              f"{r['tuned_sensitivity']:>8.4f}{r['tuned_specificity']:>8.4f}")
         folds = '  '.join(f"{a:.3f}" for a in r['auc_folds'])
         n_used = int(np.sum(~np.isnan(r['auc_folds'])))
         print(f"{'':<18}per-fold AUC: {folds}  "
