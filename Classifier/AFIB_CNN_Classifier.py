@@ -379,6 +379,24 @@ def score(name, synth_n):
     print(f"Saved {out}")
 
 
+def score_folds(name, tag):
+    """Tests the 5 fold models on another database."""
+    X, y, patients = load_set(name)
+    results = np.load(os.path.join(CLASSIFIER.results_dir, f'results_{tag}.npy'), allow_pickle=True)
+    model, _ = build_external_model()
+
+    table = []
+    for fold, threshold in enumerate(results[0]['thresholds'], 1):
+        model.load_weights(os.path.join(CLASSIFIER.results_dir, f'EfficientNetB0_fold{fold}.weights.h5'))
+        y_prob = predict_rows(model, X, range(len(X)))
+        np.savez(os.path.join(CLASSIFIER.results_dir, f'scores_{name}_fold{fold}.npz'), score=y_prob, label=y, patient=patients)
+        table.append([roc_auc_score(y, y_prob), accuracy_score(y, y_prob >= 0.5), accuracy_score(y, y_prob >= threshold)])
+        print(f"Fold {fold}: auc={table[-1][0]:.4f}  acc 0.5={table[-1][1]:.4f}  acc tuned={table[-1][2]:.4f}", flush=True)
+
+    auc, acc, acc_tuned = np.mean(table, axis=0)
+    print(f"{name} mean: auc={auc:.4f}  acc 0.5={acc:.4f}  acc tuned={acc_tuned:.4f}")
+
+
 def main():
     p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument('--exclude-pure-afib', action='store_true',
@@ -398,13 +416,15 @@ def main():
                    help="train only this backbone")
     p.add_argument('--tag', default='abs',
                    help="suffix for comparison_<tag>.png and results_<tag>.npy")
-    p.add_argument('cmd', nargs='?', choices=['train', 'score'], help="train or score the afdb model instead")
+    p.add_argument('cmd', nargs='?', choices=['train', 'score', 'folds'], help="train or score the afdb model, or test the 5 fold models")
     p.add_argument('set', nargs='?', help="set to score: inner_val, mitdb, ltafdb, mitdb_ch1, ...")
     args = p.parse_args()
     if args.cmd == 'train':
         return train(args.synth_n)
     if args.cmd == 'score':
         return score(args.set, args.synth_n)
+    if args.cmd == 'folds':
+        return score_folds(args.set, args.tag)
     if args.synth_n and not args.synth_dir:
         p.error("--synth-n needs --synth-dir")
 
