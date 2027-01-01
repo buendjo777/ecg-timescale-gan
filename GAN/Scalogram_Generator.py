@@ -1,4 +1,4 @@
-"""Generate synthetic AFIB scalograms as |W| for AFIB_CNN_Classifier.py --synth-n.
+"""Generate synthetic AFIB scalograms for AFIB_CNN_Classifier.py.
 
 Usage:
     python GAN/Scalogram_Generator.py both 26743 --generator-dir /data/generators

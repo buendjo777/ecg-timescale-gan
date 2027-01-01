@@ -14,10 +14,12 @@ Usage:
     CUDA_VISIBLE_DEVICES=N python Classifier/AFIB_CNN_Classifier.py
     python Classifier/AFIB_CNN_Classifier.py [--synth-n 7500] train
     python Classifier/AFIB_CNN_Classifier.py [--synth-n 7500] score mitdb
+    python Classifier/AFIB_CNN_Classifier.py folds mitdb
 
 Reads the arrays written by Classifier_Preprocessor.py and writes the
 comparison plot and raw results to CLASSIFIER.results_dir.
 train fits one model on afdb and score runs it on another database, both on Classifier_Preprocessor.py --db arrays.
+folds tests the 5 cross-validation models on another database.
 """
 
 import argparse
@@ -44,7 +46,7 @@ from sklearn.metrics import (accuracy_score, f1_score, recall_score, precision_s
 
 from cwt_utils import make_scales
 from config import CLASSIFIER, WAVELET, SEED, PURE_AFIB_RECORDS
-from Classifier.Classifier_Preprocessor import EXTERNAL_DIR
+from Classifier.Classifier_Preprocessor import EXTERNAL_DIR, abs_resized
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -328,10 +330,10 @@ def train(synth_n):
     n_real = len(y)
 
     if synth_n:
-        Xs = np.load(os.path.join(EXTERNAL_DIR, 'synth', 'X_abs.npy'), mmap_mode='r')
+        Xs = np.load(os.path.join(EXTERNAL_DIR, 'synth', 'synthetic_scalograms.npy'), mmap_mode='r')
         if synth_n > len(Xs):
             raise SystemExit(f"--synth-n {synth_n} > {len(Xs)} available")
-        Xs = three_channels(Xs[:synth_n])
+        Xs = three_channels(np.stack([abs_resized(t) for t in Xs[:synth_n]]))
         ys = np.ones(synth_n, dtype=y.dtype)
         gs = np.full(synth_n, 'synth')
         X = _ConcatRows(X, Xs)

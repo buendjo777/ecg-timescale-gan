@@ -20,7 +20,8 @@ tell AF from non-AF windows, with and without the synthetic data.
 2. **Generation.**
    `GAN/Wavelet_WGAN.py` trains the WGAN-GP on those scalograms.
    `GAN/Wavelet_Reconstruct.py` draws samples and inverts them back to
-   ECG with the inverse CWT.
+   ECG with the inverse CWT. `GAN/Scalogram_Generator.py` writes the synthetic
+   windows used to train the classifier.
 3. **Classification.**
    `Classifier/AFIB_CNN_Classifier.py` fine-tunes ResNet50 and
    EfficientNetB0 under cross-validation grouped by patient, optionally
@@ -46,6 +47,7 @@ GAN/
   Wavelet_Preprocessor.py
   Wavelet_WGAN.py
   Wavelet_Reconstruct.py
+  Scalogram_Generator.py   synthetic windows for the classifier
   inspect_cwt.py
 ```
 
@@ -55,10 +57,12 @@ GAN/
 pip install -r requirements.txt
 ```
 
-The afdb database is public on PhysioNet:
+The databases are public on PhysioNet. Only afdb is needed for training:
 
 ```bash
 python -c "import wfdb; wfdb.dl_database('afdb', 'data/mitdb_atf')"
+python -c "import wfdb; wfdb.dl_database('mitdb', 'data/mitdb')"
+python -c "import wfdb; wfdb.dl_database('ltafdb', 'data/ltafdb')"
 ```
 
 All paths in `config.py` start at `$DATA_DIR`, which defaults to `/data`.
@@ -87,9 +91,27 @@ python GAN/inspect_cwt.py roundtrip --generator wavelet_generator_final_upright.
 python generate_figs.py --out figures
 ```
 
+To repeat the three-database comparison:
+
+```bash
+python Classifier/Classifier_Preprocessor.py --db mitdb
+python Classifier/Classifier_Preprocessor.py --db ltafdb --max-per-record 300
+python GAN/Scalogram_Generator.py upright 15000 --generator-dir <generator folder>
+
+
+python ../../Classifier/AFIB_CNN_Classifier.py --backbone EfficientNetB0
+python ../../Classifier/AFIB_CNN_Classifier.py folds mitdb
+python ../../Classifier/AFIB_CNN_Classifier.py folds ltafdb
+
+# back in the main folder
+python Classifier/Grad_CAM.py --runs runs/real runs/synth
+```
+
+Use an absolute path for `DATA_DIR` here.
+
 ## Results
 
-Every figure below comes from the thesis, on 83 150 ten-second windows from the 23 records
+Figures below comes from the thesis, on 83 150 ten-second windows from the 23 records
 of the MIT-BIH Atrial Fibrillation Database, 49 805 of them normal rhythm. Cross-validation
 is grouped by patient throughout, so no record appears in both a training and a test fold,
 and each figure is the mean over folds with its standard deviation.
@@ -129,10 +151,10 @@ Both with BatchNorm frozen in the fine-tuning phase, which is the configuration 
 selects. EfficientNet-B0 was chosen for the augmentation experiment, where it reaches an AUC
 of **0.9319 ± 0.0376**.
 
-The threshold-dependent figures sit well below the AUC because `cross_validate` cuts at a
-fixed 0.5 and never tunes it. The ranking the classifier achieves is good; the operating point
-is not chosen. Tuning it on the inner validation split would cost nothing in AUC and is left
-undone.
+The threshold-dependent figures sit well below the AUC because the thesis runs cut at a
+fixed 0.5. The ranking the classifier achieves is good; the operating point
+is not chosen. Tuning it was tried after the thesis, see
+[Three databases](#three-databases).
 
 The R-R interval baseline in `Classifier/RR_Baseline.py` reaches an AUC of **0.9767 ± 0.0053**
 from fourteen interval statistics and no wavelet transform at all. It beats the CNN on this
@@ -166,6 +188,45 @@ The variation along any row of the fold-level results is much larger than the di
 between any pair of rows, which is the observation the thesis rests on: what this classifier
 is short of is patients, not windows. Per-fold figures are in Annex A of the thesis.
 
+### Three databases
+
+This was added after the thesis. EfficientNet-B0 was trained again on the same five folds, with
+and without 15 000 synthetic AFIB windows (PyWavelets < 1.9; the thesis used 1.9.0). Each fold
+model was also tested on two databases it never trained on: MITDB (43 patients) and LTAFDB
+(84 patients, 300 windows each). Results at the 0.5 threshold:
+
+| Test set | Training | Acc. | Sens. | Spec. | AUC |
+|---|---|---|---|---|---|
+| AFDB | Real only | 0.809 | 0.726 | 0.865 | 0.905 ± 0.054 |
+| AFDB | With synthetic | 0.803 | 0.666 | 0.895 | 0.900 ± 0.065 |
+| MITDB | Real only | 0.820 | 0.896 | 0.811 | 0.920 ± 0.021 |
+| MITDB | With synthetic | 0.849 | 0.854 | 0.848 | 0.922 ± 0.016 |
+| LTAFDB | Real only | 0.835 | 0.854 | 0.812 | 0.911 ± 0.006 |
+| LTAFDB | With synthetic | 0.826 | 0.812 | 0.843 | 0.908 ± 0.009 |
+
+Synthetic data gives no clear gain here either: the AUC changes by about 0.005 at most, less than
+the spread between folds. The model misses more AF and raises fewer false alarms, as in the
+thesis. The AUC stays above 0.90 on both new databases.
+
+The same models were tested with two other thresholds. *Tuned* is
+chosen for each fold on its own validation patients. *Shared* is chosen on the AFDB test scores
+of the other folds, or of all five folds for MITDB and LTAFDB.
+
+| Test set | Training | Tuned: Acc. | Sens. | Spec. | Shared: Acc. | Sens. | Spec. |
+|---|---|---|---|---|---|---|---|
+| AFDB | Real only | 0.746 | 0.799 | 0.710 | 0.788 | 0.835 | 0.757 |
+| AFDB | With synthetic | 0.742 | 0.795 | 0.707 | 0.786 | 0.814 | 0.767 |
+| MITDB | Real only | 0.726 | 0.851 | 0.711 | 0.741 | 0.958 | 0.715 |
+| MITDB | With synthetic | 0.731 | 0.844 | 0.718 | 0.771 | 0.943 | 0.750 |
+| LTAFDB | Real only | 0.800 | 0.875 | 0.708 | 0.830 | 0.919 | 0.720 |
+| LTAFDB | With synthetic | 0.800 | 0.871 | 0.713 | 0.834 | 0.902 | 0.752 |
+
+The tuned threshold lowers the accuracy in all six cases, probably because each fold has only
+about four validation patients. The shared one finds the most AF, but is less accurate than 0.5 in
+five of the six. With the tuned threshold, synthetic data changes every figure by less than 0.01.
+
+[Confusion matrices of all 18 combinations](figures/confusion_all_runs.png)
+
 ### What the classifier looks at (Grad-CAM)
 
 This was added after the thesis. Grad-CAM was applied to the last convolutional layer of an
@@ -184,5 +245,14 @@ looks, not why, and most of these patients were in its training set.
 The weights are published as a release asset, `effb0_afdb.weights.h5`. Save the file in `models/`
 to run the script.
 
+The same was done for the models of the three-database comparison, showing each patient with the
+model that never saw it. The maps with and without synthetic data are almost the same.
+
+| | Real only | With synthetic |
+|---|---|---|
+| AFIB | ![AFIB, real only](figures/gradcam_real_AFIB.png) | ![AFIB, with synthetic](figures/gradcam_synth_AFIB.png) |
+| N | ![N, real only](figures/gradcam_real_N.png) | ![N, with synthetic](figures/gradcam_synth_N.png) |
+
 ## Use of AI tools
-AI coding assistants were used to assist in generating the figures used (generate_figs.py) 
+AI coding assistants were used to write parts of the code (mainly `generate_figs.py`, `Grad_CAM.py`
+and the test of the fold models on other databases) and to draft parts of this README.
